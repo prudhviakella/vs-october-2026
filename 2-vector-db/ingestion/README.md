@@ -4,9 +4,10 @@ The `ingestion/` part of the project: it prepares the data and loads it into Pos
 Pinecone, where the agents in `../agent/` will read it.
 
 ```
-data/raw/*.csv ─► prepare ─► data/clean/*.csv ───────────► deploy / postgres ─► RDS PostgreSQL
+data/raw/*.csv ─► prepare ─► data/clean/*.csv ───────────► deploy / postgres ─► RDS PostgreSQL (AWS)
    (14 files)       │        DATA_DICTIONARY.md                                  schema ecom · keys · comments
                     │                                                            your IP only · password in Secrets Manager
+                    │                                 └──────► postgres ────────► or a local PostgreSQL (no AWS)
                     └──────► kb_feed/kb_feed_ecom.xlsx ─────────► pinecone ────────► Pinecone index (OpenAI embeddings)
                              (61 SQL examples, executed)                          nlq-schema · nlq-examples · common
 ```
@@ -18,7 +19,8 @@ No Databricks, no Spark, no notebooks.
 |---|---|---|
 | `python run.py prepare` | nothing online | clean the CSVs, check 48 rules, write the dictionary, build the KB workbook |
 | `python run.py deploy` | AWS login | create RDS PostgreSQL (public, **your IP only**) and load it — ~10 min the first time |
-| `python run.py postgres` | AWS login | reload the deployed database (or any database set in `.env`) |
+| `python run.py postgres --aws` | AWS login | reload the deployed RDS database |
+| `python run.py postgres --local` | a local PostgreSQL | load the database `.env` names ([Local PostgreSQL](#local-postgresql--no-aws)) |
 | `python run.py pinecone --dry-run` | nothing online | build and check every knowledge-base record; send nothing |
 | `python run.py pinecone` | Pinecone key + OpenAI key | publish the knowledge base to Pinecone (embeddings: OpenAI `text-embedding-3-small`) |
 | `python run.py test` | nothing online | offline tests |
@@ -85,6 +87,9 @@ Ends with `48 of 48 rules pass` and `✓ done`.
 
 ### 4. Create RDS PostgreSQL and load it
 
+No AWS account, or want everything on your own machine? Skip steps 4, 5 and 7 and follow
+[Local PostgreSQL — macOS](#macos-1) instead.
+
 ```bash
 python run.py deploy
 ```
@@ -118,7 +123,7 @@ python run.py pinecone
 ### 7. Reload, rotate, delete
 
 ```bash
-python run.py postgres                     # reload the data into the deployed database
+python run.py postgres --aws               # reload the data into the deployed database
 
 dep() { python -c "import json; print(json.load(open('postgres/deployment.json'))['$1'])"; }
 aws secretsmanager rotate-secret --region "$(dep region)" --secret-id "$(dep secret_arn)"   # new password now
@@ -170,6 +175,9 @@ Ends with `48 of 48 rules pass` and `✓ done`.
 
 ### 4. Create RDS PostgreSQL and load it
 
+No AWS account, or want everything on your own machine? Skip steps 4, 5 and 7 and follow
+[Local PostgreSQL — Windows](#windows-1) instead.
+
 ```powershell
 python run.py deploy
 ```
@@ -204,13 +212,178 @@ python run.py pinecone
 ### 7. Reload, rotate, delete
 
 ```powershell
-python run.py postgres                     # reload the data into the deployed database
+python run.py postgres --aws               # reload the data into the deployed database
 
 $d = Get-Content postgres\deployment.json -Raw | ConvertFrom-Json
 aws secretsmanager rotate-secret --region $d.region --secret-id $d.secret_arn   # new password now
 
 python run.py deploy --destroy             # delete everything in AWS when done
 ```
+
+---
+
+## Local PostgreSQL — no AWS
+
+Load the same database onto your own machine instead of RDS. The agents read it the same way:
+they only need the `PG*` settings. Pinecone stays in the cloud — there is no local Pinecone
+in this project.
+
+```
+data/clean/*.csv ─► python run.py postgres --local ─► PostgreSQL on localhost:5432
+                    (PGHOST=localhost in .env)     database ecom · schema ecom · 14 tables
+                                                   ecom_reader: read-only user for the agents
+```
+
+**SSL:** a local PostgreSQL has no SSL set up. `load_postgres.py` uses `sslmode=disable`
+when `PGHOST` is `localhost`, `127.0.0.1` or `::1`, and `require` for any other host — so do
+**not** put `PGSSLMODE=require` in `.env` for a local database.
+
+### macOS
+
+**1. Install PostgreSQL and start it — once**
+
+```bash
+brew install postgresql@16
+brew services start postgresql@16
+echo 'export PATH="/opt/homebrew/opt/postgresql@16/bin:$PATH"' >> ~/.zshrc
+```
+
+Open a new Terminal tab so the PATH change takes effect. (On an Intel Mac the folder is
+`/usr/local/opt/postgresql@16/bin`.) Homebrew creates a database user with **your Mac user
+name** and no password; `whoami` shows the name.
+
+**2. Create the database — once**
+
+```bash
+createdb ecom
+```
+
+**3. Point `ingestion/.env` at it** — remove or comment out any other `PG*` lines:
+
+```
+PGHOST=localhost
+PGPORT=5432
+PGDATABASE=ecom
+PGUSER=<your Mac user name>
+PGPASSWORD=
+```
+
+**4. Load it**
+
+```bash
+cd ingestion
+python run.py prepare                      # only if data/clean/ does not exist yet
+python run.py postgres --local
+cd ..
+```
+
+Ends with `examples: 61 of 61 run on PostgreSQL` and `✓ done`.
+
+**5. Create a read-only user for the agents — once**
+
+```bash
+psql -d ecom -c "CREATE ROLE ecom_reader LOGIN PASSWORD 'reader'; GRANT CONNECT ON DATABASE ecom TO ecom_reader; GRANT USAGE ON SCHEMA ecom TO ecom_reader; GRANT SELECT ON ALL TABLES IN SCHEMA ecom TO ecom_reader; ALTER DEFAULT PRIVILEGES IN SCHEMA ecom GRANT SELECT ON TABLES TO ecom_reader;"
+```
+
+Reloading later keeps these grants: the load empties and refills the tables, it does not drop them.
+
+**6. Check it**
+
+```bash
+psql -d ecom -c "SELECT order_status, COUNT(*) FROM ecom.orders GROUP BY 1;"
+```
+
+**7. The agents' `.env`** — the same host, the read-only user, no `PGSSLMODE`:
+
+```
+PGHOST=localhost
+PGPORT=5432
+PGDATABASE=ecom
+PGUSER=ecom_reader
+PGPASSWORD=reader
+```
+
+Stop the server when you don't need it: `brew services stop postgresql@16`.
+
+### Windows
+
+**1. Install PostgreSQL — once**
+
+Download the PostgreSQL **16** installer from postgresql.org/download/windows (the EDB
+installer) and run it:
+
+- keep the components **PostgreSQL Server** and **Command Line Tools**;
+- choose a **password for the `postgres` user** and write it down — you need it below;
+- keep port **5432**; skip Stack Builder at the end.
+
+The server is installed as a Windows service and starts with Windows. Add
+`C:\Program Files\PostgreSQL\16\bin` to your PATH, then close and reopen PowerShell.
+
+**2. Create the database — once** (asks for the `postgres` password)
+
+```powershell
+createdb -U postgres ecom
+```
+
+**3. Point `ingestion\.env` at it** — remove or comment out any other `PG*` lines:
+
+```
+PGHOST=localhost
+PGPORT=5432
+PGDATABASE=ecom
+PGUSER=postgres
+PGPASSWORD=<the password you chose in the installer>
+```
+
+**4. Load it**
+
+```powershell
+cd ingestion
+python run.py prepare                      # only if data\clean\ does not exist yet
+python run.py postgres --local
+cd ..
+```
+
+Ends with `examples: 61 of 61 run on PostgreSQL` and `✓ done`.
+
+**5. Create a read-only user for the agents — once** (asks for the `postgres` password)
+
+```powershell
+psql -U postgres -d ecom -c "CREATE ROLE ecom_reader LOGIN PASSWORD 'reader'; GRANT CONNECT ON DATABASE ecom TO ecom_reader; GRANT USAGE ON SCHEMA ecom TO ecom_reader; GRANT SELECT ON ALL TABLES IN SCHEMA ecom TO ecom_reader; ALTER DEFAULT PRIVILEGES IN SCHEMA ecom GRANT SELECT ON TABLES TO ecom_reader;"
+```
+
+**6. Check it**
+
+```powershell
+psql -U postgres -d ecom -c "SELECT order_status, COUNT(*) FROM ecom.orders GROUP BY 1;"
+```
+
+**7. The agents' `.env`** — the same host, the read-only user, no `PGSSLMODE`:
+
+```
+PGHOST=localhost
+PGPORT=5432
+PGDATABASE=ecom
+PGUSER=ecom_reader
+PGPASSWORD=reader
+```
+
+To stop or start the server: the **Services** app → `postgresql-x64-16`.
+
+### Local and AWS side by side — one at a time
+
+Both can stay set up: the `PG*` lines in `.env` for the local database, and
+`postgres/deployment.json` for RDS. Each run loads **one** of them — you say which:
+
+```
+python run.py postgres --local     the database in .env (PG*)        — nothing goes to AWS
+python run.py postgres --aws       the RDS instance (deployment.json) — the .env PG* lines are not used
+python run.py postgres             only works when just one of the two is set up;
+                                   with both, it stops and asks for --local or --aws
+```
+
+The two never mix: a run for RDS leaves out every `PG*` line of `.env` (user, password,
+`PGSSLMODE`) and takes the user and password from the RDS secret, with SSL required.
 
 ---
 
@@ -222,7 +395,8 @@ python run.py deploy --destroy             # delete everything in AWS when done
 | `PINECONE_INDEX` | `pinecone` | default `ecom-kb`; created on first run |
 | `OPENAI_API_KEY` | `pinecone` | embeddings; or `OPENAI_SECRET_ID` (Secrets Manager id holding `{"api_key": …}`) |
 | `AWS_REGION`, `AWS_PROFILE` | `deploy`, `postgres` | your usual AWS login; default region `us-east-1` |
-| `PGHOST` … `PGPASSWORD` | `postgres` against another database | not needed after `deploy` — it uses `deployment.json` |
+| `PGHOST` … `PGPASSWORD` | `postgres --local` | the local database; never used by `postgres --aws`, which reads `deployment.json` and the RDS secret |
+| `PGSSLMODE` | optional, `--local` only | default `disable` for `localhost`, `require` for any other host; RDS always uses `require` |
 
 `.env` is in `.gitignore`. Never commit it.
 
@@ -239,6 +413,12 @@ python run.py deploy --destroy             # delete everything in AWS when done
 | `SyntaxError` on `python run.py …` | typed into the **Python Console** | use the **Terminal** tool window |
 | `could not find your public IP (… CERTIFICATE_VERIFY_FAILED …)` | **macOS**, python.org Python without certificates | use the current `deploy.py` (it brings its own); or run the "Install Certificates.command" in Applications › Python 3.12; or pass the IP — macOS: `--allow-cidr "$(curl -s https://checkip.amazonaws.com)/32"`, Windows: `--allow-cidr "$((Invoke-RestMethod https://checkip.amazonaws.com).Trim())/32"` |
 | `cannot connect to Postgres … timeout` | your IP changed (new network, VPN) | run `python run.py deploy` again — it adds your new IP |
+| `server does not support SSL, but SSL was required` | **local** PostgreSQL with `PGSSLMODE=require` in `.env` | remove the `PGSSLMODE` line |
+| `connection refused` on `localhost:5432` | the **local** server is not running | macOS: `brew services start postgresql@16` · Windows: Services app → `postgresql-x64-16` → Start |
+| `fe_sendauth: no password supplied` / `password authentication failed` | **local** password missing or wrong | Windows: `PGPASSWORD` = the installer password · macOS: leave it empty for your own user |
+| `both PostgreSQL targets are set up — say which one to load` | `.env` has `PG*` lines **and** `deployment.json` exists | add `--local` or `--aws` |
+| `database "ecom" does not exist` | the **local** database was not created | `createdb ecom` (macOS) · `createdb -U postgres ecom` (Windows) |
+| `role "…" does not exist` | **macOS**: `PGUSER` is not your Mac user name | `PGUSER=` the output of `whoami` |
 | `ResourceNotFoundException` for the secret | an id that is not the full ARN | use `secret_arn` from `deployment.json`, as the commands above do |
 | `running scripts is disabled on this system` | **Windows** execution policy | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` |
 | `python` opens the Microsoft Store | **Windows** app alias | use `py -3.12`, or turn off the alias in Settings › Apps › Advanced app settings › App execution aliases |

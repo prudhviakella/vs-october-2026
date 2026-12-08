@@ -212,9 +212,14 @@ def record(db, region: str, sg_id: str) -> dict:
 
 def load(info: dict, args) -> None:
     banner("STEP 5: load")
-    env = {**os.environ, "PGHOST": info["host"], "PGPORT": str(info["port"]), "PGDATABASE": info["database"],
-           "PGSSLMODE": os.environ.get("PGSSLMODE", "require"), "AWS_REGION": info["region"],
-           "AWS_DEFAULT_REGION": info["region"]}
+    # Leave out any PG* settings of a local database (.env), so its user, password or
+    # SSL mode cannot reach RDS. User and password come from the RDS secret; RDS needs SSL.
+    env = {}
+    for key, value in os.environ.items():
+        if key not in ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD", "PGSSLMODE", "PG_SECRET_ID"):
+            env[key] = value
+    env.update(PGHOST=info["host"], PGPORT=str(info["port"]), PGDATABASE=info["database"],
+               PGSSLMODE="require", AWS_REGION=info["region"], AWS_DEFAULT_REGION=info["region"])
     cmd = [sys.executable, str(HERE / "load_postgres.py"), "--data", str(args.data), "--secret-id", info["secret_arn"]]
     if args.kb_feed.exists():
         cmd += ["--kb-feed", str(args.kb_feed), "--check-examples"]

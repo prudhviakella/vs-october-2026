@@ -14,7 +14,8 @@
     python postgres/load_postgres.py --data data/clean --kb-feed kb_feed/kb_feed_ecom.xlsx --check-examples
 
 CONNECTION — either
-    PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD, PGSSLMODE (default "require"), or
+    PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD, PGSSLMODE (default "require";
+        "disable" when PGHOST is localhost — a local PostgreSQL has no SSL), or
     --secret-id <Secrets Manager id> for username and password — an RDS-managed
         secret (what deploy.py creates) — with PGHOST / PGPORT / PGDATABASE for the
         rest. A secret that carries host / port / dbname itself is used as is.
@@ -61,6 +62,23 @@ TABLES = ["categories", "warehouses", "suppliers", "promotions", "customers", "c
 HERE = Path(__file__).resolve().parent
 
 
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def default_sslmode(host: str | None) -> str:
+    """The SSL mode to use when PGSSLMODE is not set.
+
+    RDS accepts SSL, so a remote database gets "require": the password and the
+    data never cross the network unencrypted. A PostgreSQL on your own machine
+    (Homebrew on macOS, the EDB installer on Windows) has no SSL set up, and
+    "require" would fail with "server does not support SSL" — so a local host
+    gets "disable". Nothing leaves the machine in that case.
+    """
+    if host and host.strip().lower() in LOCAL_HOSTS:
+        return "disable"
+    return "require"
+
+
 def connect(secret_id: str | None) -> psycopg.Connection:
     """Open an autocommit connection.
 
@@ -72,16 +90,23 @@ def connect(secret_id: str | None) -> psycopg.Connection:
     that does carry host/port/dbname (one you wrote yourself) wins.
 
     Without --secret-id: everything from the PG* variables (libpq's defaults).
+
+    SSL: PGSSLMODE wins when it is set. Otherwise "disable" for a local host
+    and "require" for any other (see default_sslmode).
     """
-    sslmode = os.environ.get("PGSSLMODE", "require")
+    # STEP 1 — Without a secret, connect with the PG* variables.
     if not secret_id:
+        sslmode = os.environ.get("PGSSLMODE") or default_sslmode(os.environ.get("PGHOST"))
         return psycopg.connect(sslmode=sslmode, connect_timeout=15, autocommit=True)
+
+    # STEP 2 — With a secret, read the username and password from Secrets Manager.
     import boto3
     secret = json.loads(boto3.client("secretsmanager").get_secret_value(SecretId=secret_id)["SecretString"])
     host = secret.get("host") or os.environ.get("PGHOST")
     if not host:
         raise SystemExit(f"secret {secret_id} has no host and PGHOST is not set — "
                          "an RDS-managed secret holds only username and password")
+    sslmode = os.environ.get("PGSSLMODE") or default_sslmode(host)
     return psycopg.connect(host=host, port=int(secret.get("port") or os.environ.get("PGPORT", 5432)),
                            dbname=secret.get("dbname") or os.environ.get("PGDATABASE", "postgres"),
                            user=secret["username"], password=secret["password"],
